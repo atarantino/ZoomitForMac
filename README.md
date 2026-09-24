@@ -35,7 +35,7 @@ brew uninstall --cask zoomit
 - Viewport screenshot copy/save and region snip copy/save.
 - Optional snip dictation that records speech during a clipboard snip and copies the image and transcript together.
 - OCR snip: select a screen region and copy its recognized text to the clipboard.
-- Laser pointer (Control+0): a glowing, click-through dot with a configurable color and fading trail that follows the mouse pointer over any app, during zoom and drawing, and in recordings and screen shares. Esc or the hotkey turns it off. It turns itself off after a configurable idle time.
+- Laser pointer (Control+0): a glowing, click-through dot with a configurable color and fading trail that follows the mouse pointer over any app, during zoom and drawing, and in recordings and screen shares. Esc or the hotkey turns it off. It hides the mouse pointer while on (Homebrew build) and turns itself off after a configurable idle time.
 - Break timer with a configurable countdown, colors, opacity, background, and optional sound.
 - MP4 screen recording for the whole screen or a selected region, with optional system audio, microphone audio, and fixed webcam picture-in-picture.
 - Post-recording video editor with preview, trim, append, fades, playback controls, volume mute/slider, and export before save.
