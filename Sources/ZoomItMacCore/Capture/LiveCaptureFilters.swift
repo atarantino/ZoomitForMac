@@ -8,6 +8,27 @@ struct LiveCaptureExclusions {
     let webcam: Int?
     let laser: Int?
 
+    /// A camera can be ordered while the initial window list is in flight.
+    /// Refresh the display and windows together once if the list is stale.
+    @MainActor
+    static func resolveInitial<Display, Window>(
+        _ exclusions: @MainActor () -> LiveCaptureExclusions,
+        id: KeyPath<Window, CGWindowID>,
+        discover: @MainActor () async throws -> (Display, [Window])
+    ) async throws -> (Display, [Window]) {
+        func lookup() async throws -> (Display, [Window]) {
+            try Task.checkCancellation()
+            let (display, windows) = try await discover()
+            try Task.checkCancellation()
+            return (display, try exclusions().resolve(windows, id: id))
+        }
+        do {
+            return try await lookup()
+        } catch is MissingWindow {
+            return try await lookup()
+        }
+    }
+
     func resolve<Window>(
         _ windows: [Window],
         id: KeyPath<Window, CGWindowID>,

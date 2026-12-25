@@ -65,10 +65,11 @@ final class ModeCoordinator {
         settingsStore: settingsStore
     )
     /// Drives the laser pointer (Control+0).
-    private lazy var laserPointerController: LaserPointerController = {
+    private(set) lazy var laserPointerController: LaserPointerController = {
         let controller = LaserPointerController(settingsStore: settingsStore)
         controller.shouldHandleEscape = { [weak self] in
             guard let self else { return true }
+            if self.showingLiveZoomError { return false }
             return Self.escapeTurnsOffLaserPointer(
                 mode: self.mode,
                 isSnipping: self.isSnipping,
@@ -91,6 +92,7 @@ final class ModeCoordinator {
     /// hotkeys can be registered only while live zoom is active.
     var onBeginLiveZoomNavigation: (() -> Void)?
     var onEndLiveZoomNavigation: (() -> Void)?
+    private var showingLiveZoomError = false
 
     init(
         settingsStore: SettingsStore,
@@ -371,7 +373,17 @@ final class ModeCoordinator {
                 } else {
                     stopLiveCapture()
                 }
-                if !(error is CancellationError) { presentError(error) }
+                guard !(error is CancellationError) else { return }
+                // Let startup unwind before presenting a modal alert. Both
+                // shutdown and a waiting laser depend on that task finishing.
+                Task { [laser = laserPointerController.pendingShow] in
+                    await session.shutdown?.value
+                    await laser?.value
+                    guard self.liveCaptureSession == nil else { return }
+                    self.showingLiveZoomError = true
+                    defer { self.showingLiveZoomError = false }
+                    self.presentError(error)
+                }
             }
         }
     }
@@ -639,7 +651,7 @@ final class ModeCoordinator {
         session.stop()
     }
 
-    private func presentError(_ error: Error) {
+    var presentError: (Error) -> Void = { error in
         let alert = NSAlert(error: error)
         alert.runModal()
     }

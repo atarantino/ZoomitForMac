@@ -13,7 +13,7 @@ final class LaserPointerController {
     private var window: NSWindow?
     private var pointerView: LaserPointerView?
     private var timer: Timer?
-    private var pendingShow: Task<Void, Never>?
+    private(set) var pendingShow: Task<Void, Never>?
     private let cursorHider = LaserPointerCursorHider()
     /// Seconds without mouse movement before the pointer turns itself off, or
     /// nil to stay on until toggled.
@@ -99,7 +99,7 @@ final class LaserPointerController {
         tick()
         window.alphaValue = 0
         window.orderFrontRegardless()
-        pendingShow = Self.prepareWindow(window.windowNumber, prepare: prepareToShow) { [weak self, weak window] in
+        prepareForDisplay(window.windowNumber) { [weak self, weak window] in
             guard let self, let window, self.window === window else { return }
             window.alphaValue = 1
             if settings.laserPointerHidesCursor { self.cursorHider.hide() }
@@ -116,6 +116,16 @@ final class LaserPointerController {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         installEscapeMonitor()
+    }
+
+    /// Keep the pending reveal available to the owner so that a capture
+    /// failure cannot block it behind a modal alert.
+    func prepareForDisplay(
+        _ number: Int,
+        reveal: @escaping @MainActor () -> Void,
+        failed: @escaping @MainActor (Error) -> Void
+    ) {
+        pendingShow = Self.prepareWindow(number, prepare: prepareToShow, reveal: reveal, failed: failed)
     }
 
     /// The timer and Escape remain active during preparation. Cancelling a
