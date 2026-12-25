@@ -29,23 +29,29 @@ struct LiveCaptureTests {
         let start = Gate()
         let queued = Gate()
         var events: [String] = []
+        var overlay: Int?
+        var webcam: Int?
         let filters = LiveCaptureFilters {
             await start.wait()
+            overlay = 10
             events.append("started")
         }
         var attempts = 0
         let pending = LaserPointerController.prepareWindow(30) { number in
-            let update = filters.replace {
+            queued.release()
+            try await filters.replace {
+                LiveCaptureExclusions(overlay: overlay, webcam: webcam, laser: number)
+            } apply: { request in
                 attempts += 1
+                #expect(request.overlay == 10)
+                // A camera can appear between the first lookup and the retry.
+                webcam = 20
                 // ScreenCaptureKit hasn't listed the transparent window yet.
                 let available: [CGWindowID] = attempts == 1 ? [10, 20] : [10, 20, 30, 40]
-                let request = LiveCaptureExclusions(overlay: 10, webcam: 20, laser: number)
                 let matched = try request.resolve(available, id: \.self)
                 #expect(matched == [10, 20, 30])
                 events.append("excluded")
             }
-            queued.release()
-            try await update.value
         } reveal: {
             events.append("visible")
         } failed: { _ in
@@ -59,6 +65,42 @@ struct LiveCaptureTests {
         #expect(events == ["started", "excluded", "visible"])
     }
 
+    @Test func incompleteReplacementMustNotDropActiveExclusions() throws {
+        let existing: Set<Int> = [10, 20, 30]
+        let request = LiveCaptureExclusions(overlay: 10, webcam: 20, laser: 31)
+        for partial: [CGWindowID] in [[10, 31], [20, 31], [10, 20]] {
+            #expect(throws: LiveCaptureExclusions.MissingWindow.self) {
+                try request.resolve(partial, id: \.self, preserving: existing)
+            }
+        }
+        // A closed camera or superseded laser is no longer required.
+        let current = LiveCaptureExclusions(overlay: 10, webcam: nil, laser: 31)
+        let matched = try current.resolve([CGWindowID(10), 31], id: \.self, preserving: existing)
+        #expect(matched == [10, 31])
+    }
+
+    @Test func cancelledLaserSkipsQueuedWindowLookup() async {
+        let finishStartup = Gate()
+        let queued = Gate()
+        let filters = LiveCaptureFilters { await finishStartup.wait() }
+        let pending = LaserPointerController.prepareWindow(11) { number in
+            queued.release()
+            try await filters.replace {
+                Issue.record("A closed pointer should not request an exclusion")
+                return LiveCaptureExclusions(overlay: 10, webcam: nil, laser: number)
+            } apply: { _ in Issue.record("Unexpected filter replacement") }
+        } reveal: {
+            Issue.record("A cancelled laser became visible")
+        } failed: { _ in
+            Issue.record("An intentional stop should not report an error")
+        }
+        await queued.wait()
+        pending.cancel()
+        finishStartup.release()
+        await pending.value
+        await filters.waitForCompletion()
+    }
+
     @Test func rapidToggleSerializesNonCancellableUpdates() async {
         let filters = LiveCaptureFilters {}
         let firstInFlight = Gate()
@@ -68,15 +110,17 @@ struct LiveCaptureTests {
         var visible: [Int] = []
         func toggleOn(_ id: Int) -> Task<Void, Never> {
             LaserPointerController.prepareWindow(id) { number in
-                let task = filters.replace {
-                    if number == 1 {
+                if number == 2 { secondQueued.release() }
+                try await filters.replace {
+                    LiveCaptureExclusions(overlay: 10, webcam: nil, laser: number)
+                } apply: { request in
+                    let laser = try #require(request.laser)
+                    if laser == 1 {
                         firstInFlight.release()
                         await finishFirst.wait()
                     }
-                    applied.append(number)
+                    applied.append(laser)
                 }
-                if number == 2 { secondQueued.release() }
-                try await task.value
             } reveal: {
                 visible.append(id)
             } failed: { _ in
@@ -102,11 +146,13 @@ struct LiveCaptureTests {
         var attempts = 0
         var failures = 0
         var visible = false
-        let failed = LaserPointerController.prepareWindow(11) { _ in
+        let failed = LaserPointerController.prepareWindow(11) { number in
             try await filters.replace {
+                LiveCaptureExclusions(overlay: 10, webcam: nil, laser: number)
+            } apply: { _ in
                 attempts += 1
                 throw Failure.filter
-            }.value
+            }
         } reveal: {
             visible = true
         } failed: { error in
@@ -115,7 +161,9 @@ struct LiveCaptureTests {
         }
         await failed.value
         #expect(!visible && failures == 1 && attempts == 2)
-        try await filters.replace { attempts += 1 }.value
+        try await filters.replace {
+            LiveCaptureExclusions(overlay: 10, webcam: nil, laser: 12)
+        } apply: { _ in attempts += 1 }
         #expect(attempts == 3)
     }
 
@@ -124,9 +172,10 @@ struct LiveCaptureTests {
         let stopped = LiveCaptureFilters {}
         stopped.cancel()
         for session in [failed, stopped] {
-            let task = session.replace { Issue.record("Unexpected filter update") }
-            if case .success = await task.result {
-                Issue.record("Unavailable streams must not confirm an exclusion")
+            await #expect(throws: (any Error).self) {
+                try await session.replace {
+                    LiveCaptureExclusions(overlay: 10, webcam: nil, laser: 11)
+                } apply: { _ in Issue.record("Unexpected filter update") }
             }
         }
     }
@@ -150,7 +199,10 @@ struct LiveCaptureTests {
         await beganStill.wait()
         let update = Task {
             requested.release()
-            try await session.updateExcludedWindows(exclusions)
+            try await session.updateExcludedWindows {
+                Issue.record("Unexpected window lookup after stop")
+                return exclusions
+            }
         }
         await requested.wait()
         session.stop()

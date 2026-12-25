@@ -19,6 +19,7 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     @MainActor private var stream: SCStream?
     @MainActor private var captureDisplay: SCDisplay?
     @MainActor private var filters: LiveCaptureFilters?
+    @MainActor private var excludedIDs: Set<Int> = []
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let sampleQueue = DispatchQueue(label: "com.zoomitmac.livecapture")
     private let frameHandler: @MainActor (CGImage) -> Void
@@ -72,16 +73,17 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
         self.stream = stream
         try await stream.startCapture()
+        excludedIDs = Set(ownWindows.map { Int($0.windowID) })
     }
 
     /// Replaces the excluded windows on a running stream, for ZoomIt windows
     /// that appear after live zoom started (the laser pointer).
     @MainActor
-    func updateExcludedWindows(_ exclusions: LiveCaptureExclusions) async throws {
+    func updateExcludedWindows(_ exclusions: @escaping @MainActor () -> LiveCaptureExclusions) async throws {
         guard let filters else { throw CancellationError() }
-        try await filters.replace {
-            try await self.replaceFilter(exclusions)
-        }.value
+        try await filters.replace(exclusions) { request in
+            try await self.replaceFilter(request)
+        }
     }
 
     @MainActor
@@ -93,8 +95,9 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
         // window as on screen.
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         try Task.checkCancellation()
-        let excluded = try exclusions.resolve(content.windows, id: \.windowID)
+        let excluded = try exclusions.resolve(content.windows, id: \.windowID, preserving: excludedIDs)
         try await stream.updateContentFilter(SCContentFilter(display: captureDisplay, excludingWindows: excluded))
+        excludedIDs = Set(excluded.map { Int($0.windowID) })
     }
 
     @MainActor
