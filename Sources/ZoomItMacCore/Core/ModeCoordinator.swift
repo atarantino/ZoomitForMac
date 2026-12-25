@@ -77,19 +77,10 @@ final class ModeCoordinator {
         }
         controller.prepareToShow = { @MainActor [weak self] windowNumber in
             guard let self else { throw CancellationError() }
-            // Live zoom can be closed or replaced while its filter is changing.
-            // Only a successful update on the current session permits reveal.
-            while let session = self.liveCaptureSession {
-                try Task.checkCancellation()
-                do {
-                    try await session.updateExcludedWindows {
-                        self.liveZoomExclusions(laser: windowNumber)
-                    }
-                } catch {
-                    if self.liveCaptureSession === session { throw error }
-                    continue
+            try await Self.prepareLaserWindow(currentSession: { self.liveCaptureSession }) { session in
+                try await session.updateExcludedWindows {
+                    self.liveZoomExclusions(laser: windowNumber)
                 }
-                if self.liveCaptureSession === session { return }
             }
         }
         return controller
@@ -128,6 +119,20 @@ final class ModeCoordinator {
             switch command {
             case .activateStaticZoom, .activateLiveZoom, .activateDrawWithoutZoom, .snipRegion, .zoomIn, .zoomOutOrExit:
                 return
+            default:
+                break
+            }
+        }
+
+        // During the initial still there is a live session but no overlay yet.
+        // A second toggle or exit must still cancel the pending activation.
+        if mode == .idle, liveCaptureSession != nil {
+            switch command {
+            case .activateLiveZoom, .exit:
+                stopLiveCapture()
+                return
+            case .activateStaticZoom, .activateDrawWithoutZoom, .snipRegion, .snipOcr, .toggleBreakTimer:
+                stopLiveCapture()
             default:
                 break
             }
@@ -226,6 +231,24 @@ final class ModeCoordinator {
         return mode == .idle || mode == .recording
     }
 
+    /// Only the current session can confirm a laser exclusion. If live zoom
+    /// ended in the meantime, the laser is free to appear on the desktop.
+    static func prepareLaserWindow(
+        currentSession: () -> LiveCaptureSession?,
+        update: (LiveCaptureSession) async throws -> Void
+    ) async throws {
+        while let session = currentSession() {
+            try Task.checkCancellation()
+            do {
+                try await update(session)
+            } catch {
+                if currentSession() === session { throw error }
+                continue
+            }
+            if currentSession() === session { return }
+        }
+    }
+
     /// ZoomIt windows live zoom leaves out of its source capture: the overlay
     /// itself (to prevent feedback), the webcam PiP when recording, and the
     /// laser pointer, which stays live on top of the magnified image.
@@ -305,31 +328,29 @@ final class ModeCoordinator {
             return
         }
 
-        Task { @MainActor in
-            guard mode == .idle, liveCaptureSession == nil else { return }
-            let settings = settingsStore.load()
-            let session = LiveCaptureSession { [weak self] image in
-                guard let self, self.mode == .liveZoom || self.isExiting else { return }
-                self.overlayController.updateLiveImage(image)
+        let settings = settingsStore.load()
+        let session = LiveCaptureSession { [weak self] image in
+            guard let self, self.mode == .liveZoom || self.isExiting else { return }
+            self.overlayController.updateLiveImage(image)
+        }
+        liveCaptureSession = session
+        var didShowOverlay = false
+        session.start(display: display, prepareOverlay: {
+            let frame = try await self.captureDisplayForOverlay(display)
+            guard self.liveCaptureSession === session, self.mode == .idle, !self.isSnipping else {
+                throw CancellationError()
             }
-            liveCaptureSession = session
-            var didShowOverlay = false
-            do {
-                try await session.start(display: display, prepareOverlay: {
-                    let frame = try await self.captureDisplayForOverlay(display)
-                    guard self.liveCaptureSession === session, self.mode == .idle, !self.isSnipping else {
-                        throw CancellationError()
-                    }
-                    self.showLiveOverlay(frame, settings: settings)
-                    didShowOverlay = true
-                }, exclusions: {
-                    self.liveZoomExclusions(laser: self.laserPointerController.visibleWindowNumber)
-                })
-                // A late startup must not re-arm navigation or interrupt exit.
-                guard liveCaptureSession === session, !isExiting else { return }
+            self.showLiveOverlay(frame, settings: settings)
+            didShowOverlay = true
+        }, exclusions: {
+            self.liveZoomExclusions(laser: self.laserPointerController.visibleWindowNumber)
+        }) { [self] result in
+            guard liveCaptureSession === session else { return }
+            switch result {
+            case .success:
+                guard !isExiting else { return }
                 onBeginLiveZoomNavigation?()
-            } catch {
-                guard liveCaptureSession === session else { return }
+            case .failure(let error):
                 if didShowOverlay {
                     exitActiveMode()
                 } else {
