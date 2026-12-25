@@ -238,8 +238,8 @@ final class LaserPointerController {
 
     /// A pending capture exclusion keeps the laser invisible in recordings too.
     var recordingLayer: RecordingOverlay.Laser? {
-        guard let window, let pointerView, window.alphaValue > 0 else { return nil }
-        return RecordingOverlay.Laser(frame: window.frame, view: pointerView)
+        guard let window, let pointerView else { return nil }
+        return RecordingOverlay.Laser(frame: window.frame, view: pointerView, alpha: window.alphaValue)
     }
 
     static func color(rgb: UInt32) -> NSColor {
