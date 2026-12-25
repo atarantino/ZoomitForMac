@@ -35,6 +35,7 @@ private final class SuspendedStill: ScreenCaptureService {
     let finish = Gate()
     let returned = Gate()
     var cancelled = false
+    var error: Error = CancellationError()
 
     func captureDisplay(_ display: DisplayDescriptor, excludingWindowNumbers: [Int]) async throws -> CapturedFrame {
         began.release()
@@ -42,7 +43,7 @@ private final class SuspendedStill: ScreenCaptureService {
         cancelled = Task.isCancelled
         returned.release()
         // Never allow a real overlay or stream, even if cancellation regresses.
-        throw CancellationError()
+        throw error
     }
 }
 
@@ -50,12 +51,10 @@ private final class SuspendedStill: ScreenCaptureService {
 struct LiveZoomCoordinatorTests {
     private enum Failure: Error { case startup, filter }
 
-    @Test(arguments: [AppCommand.activateLiveZoom, .exit])
-    func stopWhileWaitingForFirstStill(_ command: AppCommand) async {
+    private func makeCoordinator(still: SuspendedStill) -> ModeCoordinator {
         let desktop = TestDesktop()
-        let still = SuspendedStill()
         let resources = UserDefaultsUserSelectedResourceAccess()
-        let coordinator = ModeCoordinator(
+        return ModeCoordinator(
             settingsStore: desktop, permissionService: desktop, displayManager: desktop,
             captureService: still,
             overlayController: OverlayWindowController(
@@ -64,6 +63,13 @@ struct LiveZoomCoordinatorTests {
             annotationController: AnnotationController(), viewportController: ZoomViewportController(),
             userSelectedResourceAccess: resources
         )
+    }
+
+    @Test(arguments: [AppCommand.activateLiveZoom, .exit])
+    func stopWhileWaitingForFirstStill(_ command: AppCommand) async {
+        let still = SuspendedStill()
+        let coordinator = makeCoordinator(still: still)
+        coordinator.presentError = { _ in Issue.record("Unexpected alert after cancellation") }
         coordinator.onBeginLiveZoomNavigation = { Issue.record("A cancelled session enabled navigation") }
         coordinator.handle(.activateLiveZoom)
         await still.began.wait()
@@ -72,6 +78,41 @@ struct LiveZoomCoordinatorTests {
         await still.returned.wait()
         #expect(still.cancelled)
         #expect(coordinator.mode == .idle)
+    }
+
+    @Test func startupErrorWaitsForPendingLaserBeforePresentingAlert() async {
+        let still = SuspendedStill()
+        still.error = Failure.startup
+        let coordinator = makeCoordinator(still: still)
+        let laser = coordinator.laserPointerController
+        let preparing = Gate()
+        let presented = Gate()
+        var events: [String] = []
+        coordinator.onEndLiveZoomNavigation = { events.append("closed") }
+        coordinator.presentError = { error in
+            #expect(error as? Failure == .startup)
+            #expect(!laser.shouldHandleEscape())
+            events.append("alert")
+            presented.release()
+        }
+        coordinator.handle(.activateLiveZoom)
+        await still.began.wait()
+        let prepare = laser.prepareToShow
+        laser.prepareToShow = { number in
+            preparing.release()
+            try await prepare(number)
+        }
+        laser.prepareForDisplay(42) {
+            events.append("desktop")
+        } failed: { _ in
+            Issue.record("A failed live zoom should leave the desktop laser available")
+        }
+        await preparing.wait()
+        still.finish.release()
+        await presented.wait()
+        #expect(events == ["closed", "desktop", "alert"])
+        #expect(coordinator.mode == .idle)
+        #expect(laser.shouldHandleEscape())
     }
 
     @Test func failureClearsSessionBeforeReleasingPendingLaser() async throws {

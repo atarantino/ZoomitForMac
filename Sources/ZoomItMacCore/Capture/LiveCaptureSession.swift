@@ -20,6 +20,7 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     @MainActor private var captureDisplay: SCDisplay?
     @MainActor private var filters: LiveCaptureFilters?
     @MainActor private var excludedIDs: Set<Int> = []
+    @MainActor private(set) var shutdown: Task<Void, Never>?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let sampleQueue = DispatchQueue(label: "com.zoomitmac.livecapture")
     private let frameHandler: @MainActor (CGImage) -> Void
@@ -55,16 +56,15 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     @MainActor
-    private func startStream(display: DisplayDescriptor, exclusions: () -> LiveCaptureExclusions) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        try Task.checkCancellation()
-        guard let captureDisplay = content.displays.first(where: { $0.displayID == display.id }) else {
-            throw ScreenCaptureError.displayNotFound
+    private func startStream(display: DisplayDescriptor, exclusions: @MainActor () -> LiveCaptureExclusions) async throws {
+        let (captureDisplay, ownWindows) = try await LiveCaptureExclusions.resolveInitial(exclusions, id: \SCWindow.windowID) {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let captureDisplay = content.displays.first(where: { $0.displayID == display.id }) else {
+                throw ScreenCaptureError.displayNotFound
+            }
+            return (captureDisplay, content.windows)
         }
-
-        // Read current IDs after enumeration. A laser closed during discovery
-        // is no longer required. Pending lasers wait for a filter replacement.
-        let ownWindows = try exclusions().resolve(content.windows, id: \.windowID)
+        try Task.checkCancellation()
         let filter = SCContentFilter(display: captureDisplay, excludingWindows: ownWindows)
 
         let configuration = SCStreamConfiguration()
@@ -104,7 +104,7 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
         guard let filters else { return }
         self.filters = nil
         filters.cancel()
-        Task {
+        shutdown = Task {
             await filters.waitForCompletion()
             guard let stream else { return }
             self.stream = nil

@@ -25,6 +25,32 @@ final class Gate {
 struct LiveCaptureTests {
     private enum Failure: Error { case startup, filter }
 
+    @Test func startupRefreshesMissingShareableWindowsOnce() async throws {
+        var scans = 0
+        var webcam: Int?
+        let (display, excluded) = try await LiveCaptureExclusions.resolveInitial({
+            LiveCaptureExclusions(overlay: 10, webcam: webcam, laser: 30)
+        }, id: \CGWindowID.self) {
+            scans += 1
+            // The camera becomes visible after the first list was captured.
+            webcam = 20
+            return (scans, scans == 1 ? [10, 30] : [10, 20, 30, 40])
+        }
+        #expect(scans == 2 && display == 2)
+        #expect(excluded == [10, 20, 30])
+
+        scans = 0
+        await #expect(throws: LiveCaptureExclusions.MissingWindow.self) {
+            try await LiveCaptureExclusions.resolveInitial({
+                LiveCaptureExclusions(overlay: 10, webcam: nil, laser: 30)
+            }, id: \CGWindowID.self) {
+                scans += 1
+                return (scans, [10])
+            }
+        }
+        #expect(scans == 2)
+    }
+
     @Test func laserWaitsForStartupAndACompleteFilter() async {
         let start = Gate()
         let queued = Gate()
@@ -162,16 +188,25 @@ struct LiveCaptureTests {
         #expect(visible == [2])
     }
 
-    @Test func failedFilterNeverRevealsAndDoesNotPoisonLaterRequests() async throws {
+    @Test(arguments: [false, true])
+    func failedFilterNeverRevealsAndDoesNotPoisonLaterRequests(_ cancelDuringUpdate: Bool) async throws {
         let filters = LiveCaptureFilters {}
-        var attempts = 0
+        let inFlight = Gate()
+        let finish = Gate()
+        var lookups = 0
         var failures = 0
         var visible = false
         let failed = LaserPointerController.prepareWindow(11) { number in
             try await filters.replace {
                 LiveCaptureExclusions(overlay: 10, webcam: nil, laser: number)
-            } discover: { [10, number] } apply: { _, _ in
-                attempts += 1
+            } discover: {
+                lookups += 1
+                return [10, number]
+            } apply: { _, _ in
+                if cancelDuringUpdate {
+                    inFlight.release()
+                    await finish.wait()
+                }
                 throw Failure.filter
             }
         } reveal: {
@@ -180,12 +215,20 @@ struct LiveCaptureTests {
             #expect(error is Failure)
             failures += 1
         }
+        if cancelDuringUpdate {
+            await inFlight.wait()
+            failed.cancel()
+            finish.release()
+        }
         await failed.value
-        #expect(!visible && failures == 1 && attempts == 2)
+        #expect(!visible)
+        #expect(lookups == (cancelDuringUpdate ? 1 : 2))
+        #expect(failures == (cancelDuringUpdate ? 0 : 1))
+        var recovered = false
         try await filters.replace {
             LiveCaptureExclusions(overlay: 10, webcam: nil, laser: 12)
-        } discover: { [10, 12] } apply: { _, _ in attempts += 1 }
-        #expect(attempts == 3)
+        } discover: { [10, 12] } apply: { _, _ in recovered = true }
+        #expect(recovered)
     }
 
     @Test func failedStartupAndShutdownBlockReplacements() async {
