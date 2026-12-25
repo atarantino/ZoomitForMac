@@ -153,13 +153,15 @@ final class OverlayWindowController {
     /// so the magnified overlay is never captured back into itself.
     var overlayWindowNumber: Int? { window?.windowNumber }
 
-    /// The overlay's frame in AppKit screen coordinates (the display it covers).
-    var overlayScreenFrame: CGRect? { window?.frame }
-
-    /// Renders the overlay exactly as ZoomIt shows it so the recorder can encode
-    /// zoom/drawing even when ScreenCaptureKit omits our own windows.
-    func captureFrameForRecording(sourceRect: CGRect?) -> CGImage? {
-        canvasView?.captureRecordingImage(sourceRect: sourceRect)
+    /// Keep the canvas lazy so recording another display doesn't snapshot it.
+    func recordingOverlay(laser: RecordingOverlay.Laser?) -> RecordingOverlay? {
+        guard let window, let canvasView else { return nil }
+        return RecordingOverlay(
+            displayID: canvasView.displayID,
+            screenFrame: window.frame,
+            snapshot: canvasView.captureRecordingImage,
+            laser: laser
+        )
     }
 
     func requestRedraw() {

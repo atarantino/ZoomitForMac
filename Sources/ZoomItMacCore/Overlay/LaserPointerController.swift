@@ -236,49 +236,10 @@ final class LaserPointerController {
         pointerView.update(pointer: local, now: now)
     }
 
-    /// Draws the current dot and trail onto a rendered zoom/draw frame for the
-    /// recorder, which records ZoomIt's canvas instead of the screen while an
-    /// overlay is up and so would otherwise leave the laser out.
-    /// `imageScreenFrame` is the screen area the image shows, in AppKit screen
-    /// coordinates. Returns nil when the laser isn't on that screen.
-    func compositeForRecording(onto image: CGImage, imageScreenFrame: CGRect) -> CGImage? {
+    /// A pending capture exclusion keeps the laser invisible in recordings too.
+    var recordingLayer: RecordingOverlay.Laser? {
         guard let window, let pointerView, window.alphaValue > 0 else { return nil }
-        return Self.composite(
-            onto: image,
-            imageScreenFrame: imageScreenFrame,
-            layerScreenFrame: window.frame
-        ) { context in
-            pointerView.renderContents(in: context)
-        }
-    }
-
-    /// Draws `drawLayer` (in points, relative to `layerScreenFrame`) over
-    /// `image`, which covers `imageScreenFrame` at its own pixel scale.
-    static func composite(
-        onto image: CGImage,
-        imageScreenFrame: CGRect,
-        layerScreenFrame: CGRect,
-        drawLayer: (CGContext) -> Void
-    ) -> CGImage? {
-        guard imageScreenFrame.width > 0, layerScreenFrame.intersects(imageScreenFrame),
-              let context = CGContext(
-                data: nil,
-                width: image.width,
-                height: image.height,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-              ) else { return nil }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        let scale = CGFloat(image.width) / imageScreenFrame.width
-        context.scaleBy(x: scale, y: scale)
-        context.translateBy(
-            x: layerScreenFrame.minX - imageScreenFrame.minX,
-            y: layerScreenFrame.minY - imageScreenFrame.minY
-        )
-        drawLayer(context)
-        return context.makeImage()
+        return RecordingOverlay.Laser(frame: window.frame, view: pointerView)
     }
 
     static func color(rgb: UInt32) -> NSColor {
