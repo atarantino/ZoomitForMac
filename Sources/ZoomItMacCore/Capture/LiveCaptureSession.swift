@@ -34,17 +34,24 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     func start(
         display: DisplayDescriptor,
         prepareOverlay: @escaping @MainActor () async throws -> Void,
-        exclusions: @escaping @MainActor () -> LiveCaptureExclusions
-    ) async throws {
-        let filters = LiveCaptureFilters {
-            // A newly enabled laser must also wait for the initial still.
-            try Task.checkCancellation()
-            try await prepareOverlay()
-            try Task.checkCancellation()
-            try await self.startStream(display: display, exclusions: exclusions)
+        exclusions: @escaping @MainActor () -> LiveCaptureExclusions,
+        completion: @escaping @MainActor (Result<Void, Error>) -> Void
+    ) {
+        // Publish the start task synchronously. On failure, remove the session
+        // from its owner before any waiting laser can observe the error.
+        filters = LiveCaptureFilters {
+            do {
+                try Task.checkCancellation()
+                try await prepareOverlay()
+                try Task.checkCancellation()
+                try await self.startStream(display: display, exclusions: exclusions)
+                try Task.checkCancellation()
+                completion(.success(()))
+            } catch {
+                completion(.failure(error))
+                throw error
+            }
         }
-        self.filters = filters
-        try await filters.waitUntilStarted()
     }
 
     @MainActor
@@ -81,23 +88,15 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     @MainActor
     func updateExcludedWindows(_ exclusions: @escaping @MainActor () -> LiveCaptureExclusions) async throws {
         guard let filters else { throw CancellationError() }
-        try await filters.replace(exclusions) { request in
-            try await self.replaceFilter(request)
+        try await filters.replace(exclusions, discover: {
+            // A transparent laser isn't counted as an on-screen window.
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false).windows
+        }) { [self] request, windows in
+            guard let stream, let captureDisplay else { throw CancellationError() }
+            let excluded = try request.resolve(windows, id: \.windowID, preserving: excludedIDs)
+            try await stream.updateContentFilter(SCContentFilter(display: captureDisplay, excludingWindows: excluded))
+            excludedIDs = Set(excluded.map { Int($0.windowID) })
         }
-    }
-
-    @MainActor
-    private func replaceFilter(_ exclusions: LiveCaptureExclusions) async throws {
-        guard let stream, let captureDisplay else { throw CancellationError() }
-        // Look up all windows, not only on-screen ones: the laser pointer is
-        // still fully transparent at this point so it isn't captured before
-        // the filter changes, and ScreenCaptureKit doesn't count a transparent
-        // window as on screen.
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        try Task.checkCancellation()
-        let excluded = try exclusions.resolve(content.windows, id: \.windowID, preserving: excludedIDs)
-        try await stream.updateContentFilter(SCContentFilter(display: captureDisplay, excludingWindows: excluded))
-        excludedIDs = Set(excluded.map { Int($0.windowID) })
     }
 
     @MainActor
@@ -126,7 +125,7 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
 
         let boxed = SendableCGImage(image: cgImage)
         Task { @MainActor [weak self] in
-            guard let self, self.filters != nil, self.stream === stream else { return }
+            guard let self, let filters = self.filters, filters.acceptsFrame(from: stream, current: self.stream) else { return }
             self.frameHandler(boxed.image)
         }
     }
