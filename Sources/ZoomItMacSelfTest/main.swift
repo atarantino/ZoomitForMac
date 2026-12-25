@@ -141,7 +141,11 @@ if args.count >= 2, args[1] == "--bench-stitch" {
 
 Task { @MainActor in
     do {
-        try SelfTestRunner.run()
+        if args.contains("--laser-pointer") {
+            try SelfTestRunner.runLaserPointerTests()
+        } else {
+            try SelfTestRunner.run()
+        }
         print("ZoomItMacSelfTest: PASS")
         Foundation.exit(EXIT_SUCCESS)
     } catch {

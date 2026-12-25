@@ -872,21 +872,11 @@ final class ZoomCanvasView: NSView {
         return rep.cgImage
     }
 
-    /// Snapshots the visible overlay for the recorder. `sourceRect` is a region
-    /// recording crop in display points with a top-left origin.
-    func captureRecordingImage(sourceRect: CGRect?) -> CGImage? {
-        displayIfNeeded()
-        guard let image = captureViewportImage() else { return nil }
-        guard let sourceRect else { return image }
+    var displayID: CGDirectDisplayID { capturedFrame.display.id }
 
-        let scale = window?.backingScaleFactor ?? capturedFrame.display.scaleFactor
-        let pixelRect = CGRect(
-            x: sourceRect.minX * scale,
-            y: sourceRect.minY * scale,
-            width: sourceRect.width * scale,
-            height: sourceRect.height * scale
-        ).integral
-        return image.cropping(to: pixelRect)
+    func captureRecordingImage() -> CGImage? {
+        displayIfNeeded()
+        return captureViewportImage()
     }
 
     // MARK: - Region snip

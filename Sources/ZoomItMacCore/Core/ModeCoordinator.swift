@@ -207,21 +207,6 @@ final class ModeCoordinator {
         }
     }
 
-    /// Crops a full-display recording frame to a region recording's
-    /// `sourceRect` (display points, top-left origin), matching
-    /// ZoomCanvasView.captureRecordingImage.
-    static func cropRecordingFrame(_ image: CGImage, to sourceRect: CGRect?, pointWidth: CGFloat) -> CGImage? {
-        guard let sourceRect, pointWidth > 0 else { return image }
-        let scale = CGFloat(image.width) / pointWidth
-        let pixelRect = CGRect(
-            x: sourceRect.minX * scale,
-            y: sourceRect.minY * scale,
-            width: sourceRect.width * scale,
-            height: sourceRect.height * scale
-        ).integral
-        return image.cropping(to: pixelRect)
-    }
-
     /// Escape turns the laser pointer off unless a ZoomIt mode that uses
     /// Escape itself is on screen; then Escape exits that mode and the laser
     /// stays on.
@@ -523,20 +508,11 @@ final class ModeCoordinator {
     /// overlay so the user can zoom and draw (and have those captured) while a
     /// recording is in progress.
     private func toggleRecording(region: Bool) {
-        // Make sure the Save dialog (shown after stopping) isn't hidden behind a
-        // zoom overlay by dismissing any active overlay first.
-        recordingController.overlayFrameProvider = { [weak self] sourceRect in
+        recordingController.overlayProvider = { [weak self] in
             guard let self else { return nil }
-            // The recorder encodes ZoomIt's rendered canvas while zoom or draw is
-            // up, so add the laser pointer to that frame before the region crop.
-            guard self.laserPointerController.isActive,
-                  let screenFrame = self.overlayController.overlayScreenFrame,
-                  let fullImage = self.overlayController.captureFrameForRecording(sourceRect: nil),
-                  let composited = self.laserPointerController.compositeForRecording(onto: fullImage, imageScreenFrame: screenFrame) else {
-                return self.overlayController.captureFrameForRecording(sourceRect: sourceRect)
-            }
-            return Self.cropRecordingFrame(composited, to: sourceRect, pointWidth: screenFrame.width)
+            return self.overlayController.recordingOverlay(laser: self.laserPointerController.recordingLayer)
         }
+        // Dismiss any active overlay before the Save dialog appears.
         recordingController.onWillShowSaveDialog = { [weak self] in
             self?.overlayController.prepareForPresentedWindow()
             self?.exitActiveMode()

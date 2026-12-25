@@ -60,6 +60,8 @@ swift run ZoomIt
 
 The self-test covers viewport math, annotation lifecycle/rendering, settings persistence, and panorama stitcher regressions.
 
+Run `swift run ZoomItMacSelfTest --laser-pointer` for the offscreen laser pointer tests. They use synthetic canvas and webcam images and leave the system cursor and clipboard alone.
+
 Run the sandbox product-surface tests with the App Store compiler condition:
 
 ```sh

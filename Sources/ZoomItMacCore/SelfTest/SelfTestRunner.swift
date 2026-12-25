@@ -63,11 +63,7 @@ public enum SelfTestRunner {
         try testPanoramaEscapeCancel()
         try testIdleSleepAssertionLifecycle()
         try testStatusMenuOrderMatchesWindows()
-        try testLaserPointerTrailFades()
-        try testLaserPointerIdleAutoOff()
-        try testLaserPointerEscapePrecedence()
-        try testLaserPointerRecordingComposite()
-        try testLaserPointerCursorHidingIsHomebrewOnly()
+        try runLaserPointerTests()
         try testClipTransitionUpdatesOnChange()
         try testWebcamOverlayDragOrigin()
         try testTrimSavePreservesOriginal()
@@ -924,6 +920,15 @@ public enum SelfTestRunner {
         try expect(titles.last == "Quit", "Expected Quit to be the last menu item")
     }
 
+    /// Offscreen checks that need no capture, cursor or pasteboard access.
+    public static func runLaserPointerTests() throws {
+        try testLaserPointerTrailFades()
+        try testLaserPointerIdleAutoOff()
+        try testLaserPointerEscapePrecedence()
+        try testLaserPointerRecordingComposite()
+        try testLaserPointerCursorHidingIsHomebrewOnly()
+    }
+
     /// The laser pointer trail keeps only recent samples, so it fades out
     /// shortly after the pointer stops moving.
     private static func testLaserPointerTrailFades() throws {
@@ -954,46 +959,91 @@ public enum SelfTestRunner {
         }
     }
 
-    /// Recorded zoom/draw frames get the laser drawn in at the right place:
-    /// AppKit screen coordinates mapped onto the image's pixels, then cropped
-    /// like a region recording.
+    /// Exercise the recorder's actual frame provider with an offscreen laser
+    /// view and synthetic camera. Row zero in the output bitmap is the top.
     private static func testLaserPointerRecordingComposite() throws {
-        // A 200x100 pt display at 2x, sitting to the right of the main display.
-        let screen = CGRect(x: 1000, y: 0, width: 200, height: 100)
+        let screen = CGRect(x: -200, y: 120, width: 200, height: 100)
+        let region = CGRect(x: 100, y: 0, width: 100, height: 50)
         guard let context = CGContext(data: nil, width: 400, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else {
             throw SelfTestError.failure("Could not create test context")
         }
-        context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 400, height: 200))
-        guard let background = context.makeImage() else { throw SelfTestError.failure("Could not create test image") }
-
-        // A red square at screen point (1150, 75): 150 pt from the left, 25 pt from the top.
-        let composited = LaserPointerController.composite(onto: background, imageScreenFrame: screen, layerScreenFrame: screen) { layer in
-            layer.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
-            layer.fill(CGRect(x: 145, y: 70, width: 10, height: 10))
+        func solid(_ color: NSColor) throws -> CGImage {
+            context.setFillColor(color.cgColor)
+            context.fill(CGRect(x: 0, y: 0, width: 400, height: 200))
+            guard let image = context.makeImage() else { throw SelfTestError.failure("Missing test bitmap") }
+            return image
         }
-        guard let composited else { throw SelfTestError.failure("Expected the laser to be composited onto the frame") }
-
-        func isRed(_ image: CGImage, x: Int, y: Int) -> Bool {
-            guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return false }
-            let offset = y * image.bytesPerRow + x * 4 // BGRA, row 0 at the top
-            return bytes[offset + 2] > 200 && bytes[offset] < 50
+        let canvas = try solid(.blue)
+        let green = try solid(.green)
+        let view = LaserPointerView(color: .red, trailLifetime: 0.35)
+        view.update(pointer: CGPoint(x: 125, y: 75), now: 1)
+        view.update(pointer: CGPoint(x: 150, y: 75), now: 1.1)
+        let laser = RecordingOverlay.Laser(frame: screen, view: view)
+        let camera = WebcamRecordingFrame(image: green, frame: CGRect(x: -80, y: 175, width: 60, height: 40), cornerRadius: 0)
+        var snapshots = 0
+        func overlay(_ layer: RecordingOverlay.Laser?) -> RecordingOverlay {
+            RecordingOverlay(displayID: 1, screenFrame: screen, snapshot: {
+                snapshots += 1
+                return canvas
+            }, laser: layer)
         }
-        try expect(isRed(composited, x: 300, y: 50), "Expected the laser at pixel (300, 50) of the full frame")
-        try expect(!isRed(composited, x: 100, y: 150), "Expected the rest of the frame unchanged")
+        func frame(_ layer: RecordingOverlay.Laser?, crop: CGRect? = nil,
+                   webcam: WebcamRecordingFrame? = nil) throws -> CGImage {
+            let before = snapshots
+            guard let image = overlay(layer).image(for: 1, sourceRect: crop, webcam: webcam) else {
+                throw SelfTestError.failure("Expected an overlay frame")
+            }
+            try expect(snapshots == before + 1, "Expected exactly one canvas snapshot per frame")
+            return image
+        }
+        func pixel(_ image: CGImage, _ x: Int, _ y: Int) throws -> (r: UInt8, g: UInt8, b: UInt8) {
+            guard x < image.width, y < image.height, let data = image.dataProvider?.data,
+                  let bytes = CFDataGetBytePtr(data) else { throw SelfTestError.failure("Missing pixel") }
+            let offset = y * image.bytesPerRow + x * 4
+            return (bytes[offset + 2], bytes[offset + 1], bytes[offset])
+        }
+        func checkLayers(_ image: CGImage, dotX: Int) throws {
+            // Sample the solid ring outside the white core, a trail segment,
+            // and unobscured camera content below it.
+            let dot = try pixel(image, dotX + 8, 50)
+            let trail = try pixel(image, dotX - 30, 50)
+            let backdrop = try pixel(image, dotX, 80)
+            try expect(dot.r > 220 && dot.g < 40, "Laser must be above the webcam")
+            try expect(trail.r > 80 && trail.g > 80, "Expected translucent trail over webcam")
+            try expect(backdrop.g > 220 && backdrop.r < 40, "Expected unobscured webcam pixels")
+        }
 
-        // A region recording of the top-right quarter keeps the laser in view.
-        let crop = ModeCoordinator.cropRecordingFrame(composited, to: CGRect(x: 100, y: 0, width: 100, height: 50), pointWidth: screen.width)
-        guard let crop else { throw SelfTestError.failure("Expected a cropped frame") }
-        try expect(crop.width == 200 && crop.height == 100, "Expected a 200x100 px crop, got \(crop.width)x\(crop.height)")
-        try expect(isRed(crop, x: 100, y: 50), "Expected the laser at pixel (100, 50) of the region crop")
+        let full = try frame(laser, webcam: camera)
+        try checkLayers(full, dotX: 300)
+        try expect(try pixel(full, 100, 150).b > 220, "Expected the rest of the canvas unchanged")
+        let crop = try frame(laser, crop: region, webcam: camera)
+        try expect(crop.width == 200 && crop.height == 100, "Expected a 2x region crop")
+        try checkLayers(crop, dotX: 100)
+        let fullCamera = WebcamRecordingFrame(image: green, frame: screen, cornerRadius: 0)
+        try checkLayers(try frame(laser, crop: region, webcam: fullCamera), dotX: 100)
+        let offset = try frame(laser, crop: CGRect(x: 100.25, y: 10.25, width: 75, height: 40))
+        try expect(offset.width == 151 && offset.height == 81, "Expected an integral pixel crop")
+        try expect(try pixel(offset, 108, 30).r > 220, "Laser-only crop must use the rounded top-left origin")
 
-        // A laser on another display is left out.
-        let elsewhere = LaserPointerController.composite(onto: background, imageScreenFrame: screen,
-                                                         layerScreenFrame: CGRect(x: 0, y: 0, width: 1000, height: 800)) { _ in }
-        try expect(elsewhere == nil, "Expected no composite when the laser is on another display")
+        let other = RecordingOverlay.Laser(frame: screen.offsetBy(dx: 200, dy: 0), view: view)
+        for inactive in [nil, other] {
+            try expect(try frame(inactive) === canvas, "An unmodified full frame should reuse the snapshot")
+            let fallback = try frame(inactive, crop: region)
+            try expect(fallback.width == 200 && fallback.height == 100, "Fallback must preserve the crop")
+            try expect(try pixel(fallback, 108, 50).b > 220, "Unexpected laser in fallback frame")
+            try expect(try pixel(frame(inactive, webcam: camera), 308, 50).g > 220, "Fallback lost the camera")
+        }
+        let before = snapshots
+        try expect(overlay(laser).image(for: 2, sourceRect: nil, webcam: nil) == nil && snapshots == before,
+                   "A canvas on another display must leave the original screen sample alone")
+        let failed = RecordingOverlay(displayID: 1, screenFrame: screen, snapshot: {
+            snapshots += 1
+            return nil
+        }, laser: laser)
+        try expect(failed.image(for: 1, sourceRect: region, webcam: camera) == nil && snapshots == before + 1,
+                   "A failed snapshot must fall back without recapturing the canvas")
     }
 
     /// Escape turns the laser pointer off, except while a ZoomIt mode that uses

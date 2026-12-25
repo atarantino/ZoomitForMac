@@ -724,7 +724,7 @@ final class RecordingController {
     private let webcam: WebcamOverlayController
     private let sampleQueue = DispatchQueue(label: "com.zoomitmac.recorder.samples")
     private var clipEditor: VideoClipEditorController?
-    var overlayFrameProvider: (@MainActor @Sendable (CGRect?) -> CGImage?)?
+    var overlayProvider: (@MainActor @Sendable () -> RecordingOverlay?)?
 
     init(
         captureService: ScreenCaptureService,
@@ -887,8 +887,8 @@ final class RecordingController {
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.sampleRate = 48_000
         configuration.channelCount = 2
-        let overlayFrameProvider = self.overlayFrameProvider
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: overlayFrameProvider == nil ? 60 : 30)
+        let overlayProvider = self.overlayProvider
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: overlayProvider == nil ? 60 : 30)
         configuration.queueDepth = 5
 
         let wantsSystemAudio = settings.recordSystemAudio
@@ -913,11 +913,9 @@ final class RecordingController {
         self.engine = engine
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
-        let output = RecordingStreamOutput(engine: engine, overlayFrameProvider: overlayFrameProvider.map { provider in
-            { @MainActor @Sendable in
-                guard let overlayImage = provider(sourceRect) else { return nil }
-                guard let webcamFrame = self.webcam.recordingSnapshot() else { return overlayImage }
-                return self.composite(webcamFrame, over: overlayImage, display: display, sourceRect: sourceRect)
+        let output = RecordingStreamOutput(engine: engine, overlayFrameProvider: overlayProvider.map { provider in
+            { @MainActor @Sendable [webcam] in
+                provider()?.image(for: display.id, sourceRect: sourceRect, webcam: webcam.recordingSnapshot())
             }
         })
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleQueue)
@@ -932,56 +930,6 @@ final class RecordingController {
         }
 
         try await stream.startCapture()
-    }
-
-    private func composite(_ webcamFrame: WebcamRecordingFrame, over overlayImage: CGImage, display: DisplayDescriptor, sourceRect: CGRect?) -> CGImage {
-        let width = overlayImage.width
-        let height = overlayImage.height
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bitmapInfo
-        ) else { return overlayImage }
-
-        context.interpolationQuality = .high
-        context.draw(overlayImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        let scale = CGFloat(width) / (sourceRect?.width ?? display.frame.width)
-        let source = sourceRect ?? CGRect(origin: .zero, size: display.frame.size)
-        let frame = webcamFrame.frame
-        let x = (frame.minX - display.frame.minX - source.minX) * scale
-        let topY = (display.frame.maxY - frame.maxY - source.minY) * scale
-        let webcamWidth = frame.width * scale
-        let webcamHeight = frame.height * scale
-        let drawRect = CGRect(x: x, y: CGFloat(height) - topY - webcamHeight, width: webcamWidth, height: webcamHeight).integral
-        guard drawRect.intersects(CGRect(x: 0, y: 0, width: width, height: height)) else { return overlayImage }
-
-        context.saveGState()
-        let clipped = drawRect.intersection(CGRect(x: 0, y: 0, width: width, height: height))
-        let path = CGPath(roundedRect: clipped, cornerWidth: webcamFrame.cornerRadius * scale, cornerHeight: webcamFrame.cornerRadius * scale, transform: nil)
-        context.addPath(path)
-        context.clip()
-
-        let imageSize = CGSize(width: webcamFrame.image.width, height: webcamFrame.image.height)
-        let imageAspect = imageSize.width / imageSize.height
-        let rectAspect = drawRect.width / drawRect.height
-        var imageRect = drawRect
-        if imageAspect > rectAspect {
-            imageRect.size.width = drawRect.height * imageAspect
-            imageRect.origin.x = drawRect.midX - imageRect.width / 2
-        } else {
-            imageRect.size.height = drawRect.width / imageAspect
-            imageRect.origin.y = drawRect.midY - imageRect.height / 2
-        }
-        context.draw(webcamFrame.image, in: imageRect)
-        context.restoreGState()
-
-        return context.makeImage() ?? overlayImage
     }
 
     private func setupMicrophone(device: AVCaptureDevice, engine: RecordingEngine, windNoiseRemoval: Bool) throws {
