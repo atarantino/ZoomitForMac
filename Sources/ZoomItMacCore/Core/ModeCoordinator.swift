@@ -82,7 +82,9 @@ final class ModeCoordinator {
             while let session = self.liveCaptureSession {
                 try Task.checkCancellation()
                 do {
-                    try await session.updateExcludedWindows(self.liveZoomExclusions(laser: windowNumber))
+                    try await session.updateExcludedWindows {
+                        self.liveZoomExclusions(laser: windowNumber)
+                    }
                 } catch {
                     if self.liveCaptureSession === session { throw error }
                     continue
