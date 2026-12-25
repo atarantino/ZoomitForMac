@@ -49,6 +49,10 @@ let package = Package(
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency")
             ]
+        ),
+        .testTarget(
+            name: "ZoomItMacCoreTests",
+            dependencies: ["ZoomItMacCore"]
         )
     ]
 )

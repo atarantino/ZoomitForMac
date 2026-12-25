@@ -54,6 +54,7 @@ brew uninstall --cask zoomit
 
 ```sh
 swift build
+swift test
 swift run ZoomItMacSelfTest
 swift run ZoomIt
 ```
@@ -66,6 +67,7 @@ Run the sandbox product-surface tests with the App Store compiler condition:
 
 ```sh
 swift run -Xswiftc -DZOOMIT_APP_STORE ZoomItMacSelfTest
+swift test -Xswiftc -DZOOMIT_APP_STORE
 ```
 
 Launch at login requires running ZoomIt as an app bundle so macOS attributes the login item to ZoomIt instead of the host process used for development. Build the bundle with:

@@ -75,11 +75,20 @@ final class ModeCoordinator {
                 isPanoramaActive: self.panoramaController.isActive
             )
         }
-        controller.prepareToShow = { @MainActor [weak self] in
-            // A running live zoom must stop capturing the new laser window, or
-            // it magnifies a copy of the dot under the real one.
-            guard let self, let session = self.liveCaptureSession else { return }
-            try? await session.updateExcludedWindows(self.liveZoomExcludedWindowNumbers())
+        controller.prepareToShow = { @MainActor [weak self] windowNumber in
+            guard let self else { throw CancellationError() }
+            // Live zoom can be closed or replaced while its filter is changing.
+            // Only a successful update on the current session permits reveal.
+            while let session = self.liveCaptureSession {
+                try Task.checkCancellation()
+                do {
+                    try await session.updateExcludedWindows(self.liveZoomExclusions(laser: windowNumber))
+                } catch {
+                    if self.liveCaptureSession === session { throw error }
+                    continue
+                }
+                if self.liveCaptureSession === session { return }
+            }
         }
         return controller
     }()
@@ -218,12 +227,12 @@ final class ModeCoordinator {
     /// ZoomIt windows live zoom leaves out of its source capture: the overlay
     /// itself (to prevent feedback), the webcam PiP when recording, and the
     /// laser pointer, which stays live on top of the magnified image.
-    private func liveZoomExcludedWindowNumbers() -> [Int] {
-        [
-            overlayController.overlayWindowNumber,
-            recordingController.webcamWindowNumberForScreenCaptureExclusion,
-            laserPointerController.windowNumberForScreenCaptureExclusion
-        ].compactMap { $0 }
+    private func liveZoomExclusions(laser: Int?) -> LiveCaptureExclusions {
+        LiveCaptureExclusions(
+            overlay: overlayController.overlayWindowNumber,
+            webcam: recordingController.webcamWindowNumberForScreenCaptureExclusion,
+            laser: laser
+        )
     }
 
     private func saveCurrentTypingFontSize() {
@@ -295,49 +304,61 @@ final class ModeCoordinator {
         }
 
         Task { @MainActor in
+            guard mode == .idle, liveCaptureSession == nil else { return }
+            let settings = settingsStore.load()
+            let session = LiveCaptureSession { [weak self] image in
+                guard let self, self.mode == .liveZoom || self.isExiting else { return }
+                self.overlayController.updateLiveImage(image)
+            }
+            liveCaptureSession = session
+            var didShowOverlay = false
             do {
-                // Capture one still frame for the initial display, then let the
-                // live stream keep refreshing the magnified content.
-                let frame = try await captureDisplayForOverlay(display)
-                let settings = settingsStore.load()
-                viewportController.configure(for: frame, initialZoom: settings.defaultZoomFactor)
-                annotationController.reset()
-                annotationController.currentStyle.rootWidth = settings.rootPenWidth
-                annotationController.typingFontName = settings.typingFontName
-                annotationController.typingFontSize = settings.typingFontSize
-                if settings.animateZoom {
-                    viewportController.beginZoomInAnimation()
-                }
-                overlayController.show(
-                    frame: frame,
-                    viewportController: viewportController,
-                    annotationController: annotationController,
-                    smoothImage: settings.smoothImage,
-                    excludeFromScreenCapture: true,
-                    commandSink: { [weak self] command in self?.handle(command) }
-                )
-                mode = .liveZoom
-                overlayController.updateInteractionMode(.liveZoom)
-                if settings.animateZoom {
-                    overlayController.runZoomAnimation()
-                }
-
-                // Start streaming live frames into the overlay. The stream
-                // excludes the overlay window so it is never captured back
-                // into itself.
-                let session = LiveCaptureSession { [weak self] image in
-                    guard let self, self.mode == .liveZoom || self.isExiting else { return }
-                    self.overlayController.updateLiveImage(image)
-                }
-                liveCaptureSession = session
-                try await session.start(display: display, excludingWindowNumbers: liveZoomExcludedWindowNumbers())
-
-                // Enable Control+Up/Down zoom while live zoom is on screen.
+                try await session.start(display: display, prepareOverlay: {
+                    let frame = try await self.captureDisplayForOverlay(display)
+                    guard self.liveCaptureSession === session, self.mode == .idle, !self.isSnipping else {
+                        throw CancellationError()
+                    }
+                    self.showLiveOverlay(frame, settings: settings)
+                    didShowOverlay = true
+                }, exclusions: {
+                    self.liveZoomExclusions(laser: self.laserPointerController.visibleWindowNumber)
+                })
+                // A late startup must not re-arm navigation or interrupt exit.
+                guard liveCaptureSession === session, !isExiting else { return }
                 onBeginLiveZoomNavigation?()
             } catch {
-                stopLiveCapture()
-                presentError(error)
+                guard liveCaptureSession === session else { return }
+                if didShowOverlay {
+                    exitActiveMode()
+                } else {
+                    stopLiveCapture()
+                }
+                if !(error is CancellationError) { presentError(error) }
             }
+        }
+    }
+
+    private func showLiveOverlay(_ frame: CapturedFrame, settings: AppSettings) {
+        viewportController.configure(for: frame, initialZoom: settings.defaultZoomFactor)
+        annotationController.reset()
+        annotationController.currentStyle.rootWidth = settings.rootPenWidth
+        annotationController.typingFontName = settings.typingFontName
+        annotationController.typingFontSize = settings.typingFontSize
+        if settings.animateZoom {
+            viewportController.beginZoomInAnimation()
+        }
+        overlayController.show(
+            frame: frame,
+            viewportController: viewportController,
+            annotationController: annotationController,
+            smoothImage: settings.smoothImage,
+            excludeFromScreenCapture: true,
+            commandSink: { [weak self] command in self?.handle(command) }
+        )
+        mode = .liveZoom
+        overlayController.updateInteractionMode(.liveZoom)
+        if settings.animateZoom {
+            overlayController.runZoomAnimation()
         }
     }
 
@@ -568,7 +589,7 @@ final class ModeCoordinator {
         onEndLiveZoomNavigation?()
         guard let session = liveCaptureSession else { return }
         liveCaptureSession = nil
-        Task { await session.stop() }
+        session.stop()
     }
 
     private func presentError(_ error: Error) {

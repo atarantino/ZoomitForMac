@@ -13,12 +13,12 @@ struct SendableCGImage: @unchecked Sendable {
 ///
 /// macOS has no public third-party magnification API equivalent to Windows'
 /// `magnification.dll`, so live zoom is implemented by capturing the screen with
-/// `SCStream` and magnifying each delivered frame in the overlay. The session
-/// excludes ZoomIt's own process so the magnified overlay is never captured
-/// back into itself.
+/// `SCStream` and magnifying each delivered frame in the overlay. Only the
+/// overlay, camera and laser windows are excluded from the magnified image.
 final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
-    private var stream: SCStream?
-    private var captureDisplay: SCDisplay?
+    @MainActor private var stream: SCStream?
+    @MainActor private var captureDisplay: SCDisplay?
+    @MainActor private var filters: LiveCaptureFilters?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let sampleQueue = DispatchQueue(label: "com.zoomitmac.livecapture")
     private let frameHandler: @MainActor (CGImage) -> Void
@@ -30,19 +30,33 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     @MainActor
-    func start(display: DisplayDescriptor, excludingWindowNumbers: [Int] = []) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    func start(
+        display: DisplayDescriptor,
+        prepareOverlay: @escaping @MainActor () async throws -> Void,
+        exclusions: @escaping @MainActor () -> LiveCaptureExclusions
+    ) async throws {
+        let filters = LiveCaptureFilters {
+            // A newly enabled laser must also wait for the initial still.
+            try Task.checkCancellation()
+            try await prepareOverlay()
+            try Task.checkCancellation()
+            try await self.startStream(display: display, exclusions: exclusions)
+        }
+        self.filters = filters
+        try await filters.waitUntilStarted()
+    }
+
+    @MainActor
+    private func startStream(display: DisplayDescriptor, exclusions: () -> LiveCaptureExclusions) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        try Task.checkCancellation()
         guard let captureDisplay = content.displays.first(where: { $0.displayID == display.id }) else {
             throw ScreenCaptureError.displayNotFound
         }
 
-        // Exclude only ZoomIt's source-capture windows by ID: the live overlay
-        // to prevent feedback, plus the webcam PiP when recording so it stays a
-        // fixed overlay instead of becoming part of the magnified source.
-        let excludedWindowIDs = Set(excludingWindowNumbers.map { CGWindowID($0) })
-        let ownWindows = content.windows.filter { window in
-            excludedWindowIDs.contains(window.windowID)
-        }
+        // Read current IDs after enumeration. A laser closed during discovery
+        // is no longer required. Pending lasers wait for a filter replacement.
+        let ownWindows = try exclusions().resolve(content.windows, id: \.windowID)
         let filter = SCContentFilter(display: captureDisplay, excludingWindows: ownWindows)
 
         let configuration = SCStreamConfiguration()
@@ -56,29 +70,45 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
         self.captureDisplay = captureDisplay
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-        try await stream.startCapture()
         self.stream = stream
+        try await stream.startCapture()
     }
 
     /// Replaces the excluded windows on a running stream, for ZoomIt windows
     /// that appear after live zoom started (the laser pointer).
     @MainActor
-    func updateExcludedWindows(_ windowNumbers: [Int]) async throws {
-        guard let stream, let captureDisplay else { return }
+    func updateExcludedWindows(_ exclusions: LiveCaptureExclusions) async throws {
+        guard let filters else { throw CancellationError() }
+        try await filters.replace {
+            try await self.replaceFilter(exclusions)
+        }.value
+    }
+
+    @MainActor
+    private func replaceFilter(_ exclusions: LiveCaptureExclusions) async throws {
+        guard let stream, let captureDisplay else { throw CancellationError() }
         // Look up all windows, not only on-screen ones: the laser pointer is
         // still fully transparent at this point so it isn't captured before
         // the filter changes, and ScreenCaptureKit doesn't count a transparent
         // window as on screen.
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let excludedWindowIDs = Set(windowNumbers.map { CGWindowID($0) })
-        let excluded = content.windows.filter { excludedWindowIDs.contains($0.windowID) }
+        try Task.checkCancellation()
+        let excluded = try exclusions.resolve(content.windows, id: \.windowID)
         try await stream.updateContentFilter(SCContentFilter(display: captureDisplay, excludingWindows: excluded))
     }
 
-    func stop() async {
-        guard let stream else { return }
-        self.stream = nil
-        try? await stream.stopCapture()
+    @MainActor
+    func stop() {
+        guard let filters else { return }
+        self.filters = nil
+        filters.cancel()
+        Task {
+            await filters.waitForCompletion()
+            guard let stream else { return }
+            self.stream = nil
+            captureDisplay = nil
+            try? await stream.stopCapture()
+        }
     }
 
     // MARK: - SCStreamOutput
@@ -92,9 +122,9 @@ final class LiveCaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
         guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
 
         let boxed = SendableCGImage(image: cgImage)
-        let handler = frameHandler
-        Task { @MainActor in
-            handler(boxed.image)
+        Task { @MainActor [weak self] in
+            guard let self, self.filters != nil, self.stream === stream else { return }
+            self.frameHandler(boxed.image)
         }
     }
 }
