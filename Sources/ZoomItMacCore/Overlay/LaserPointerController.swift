@@ -13,6 +13,7 @@ final class LaserPointerController {
     private var window: NSWindow?
     private var pointerView: LaserPointerView?
     private var timer: Timer?
+    private var pendingShow: Task<Void, Never>?
     private let cursorHider = LaserPointerCursorHider()
     /// Seconds without mouse movement before the pointer turns itself off, or
     /// nil to stay on until toggled.
@@ -44,8 +45,13 @@ final class LaserPointerController {
     /// Called once the laser window is on screen but still transparent, so a
     /// running live zoom can add it to its capture exclusions (see
     /// `windowNumberForScreenCaptureExclusion`) before the dot is drawn. The dot
-    /// becomes visible when the handler returns.
-    var prepareToShow: (@MainActor () async -> Void)?
+    /// becomes visible only after a successful update.
+    var prepareToShow: @MainActor (Int) async throws -> Void = { _ in }
+
+    var visibleWindowNumber: Int? {
+        guard let window, window.alphaValue > 0 else { return nil }
+        return window.windowNumber
+    }
 
     /// The pointer window's number while active, so ZoomIt's screen captures
     /// can leave the dot out of the source image.
@@ -91,21 +97,17 @@ final class LaserPointerController {
         pointerView = view
 
         tick()
-        if let prepareToShow {
-            // Order in fully transparent so the window is on screen (and can be
-            // excluded from capture) before anything is drawn.
-            window.alphaValue = 0
-            window.orderFrontRegardless()
-            Task { @MainActor [weak self, weak window] in
-                await prepareToShow()
-                guard let window, self?.window === window else { return }
-                window.alphaValue = 1
-            }
-        } else {
-            window.orderFrontRegardless()
-        }
-        if settings.laserPointerHidesCursor {
-            cursorHider.hide()
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+        pendingShow = Self.prepareWindow(window.windowNumber, prepare: prepareToShow) { [weak self, weak window] in
+            guard let self, let window, self.window === window else { return }
+            window.alphaValue = 1
+            if settings.laserPointerHidesCursor { self.cursorHider.hide() }
+        } failed: { [weak self, weak window] error in
+            guard let self, let window, self.window === window else { return }
+            self.stop()
+            NSLog("Could not prepare the laser pointer: %@", error.localizedDescription)
+            NSSound.beep()
         }
 
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -116,7 +118,29 @@ final class LaserPointerController {
         installEscapeMonitor()
     }
 
+    /// The timer and Escape remain active during preparation. Cancelling a
+    /// pending toggle must neither show the old window nor stop a newer one.
+    static func prepareWindow(
+        _ number: Int,
+        prepare: @escaping @MainActor (Int) async throws -> Void,
+        reveal: @escaping @MainActor () -> Void,
+        failed: @escaping @MainActor (Error) -> Void
+    ) -> Task<Void, Never> {
+        Task {
+            do {
+                try Task.checkCancellation()
+                try await prepare(number)
+                try Task.checkCancellation()
+                reveal()
+            } catch {
+                if !Task.isCancelled { failed(error) }
+            }
+        }
+    }
+
     func stop() {
+        pendingShow?.cancel()
+        pendingShow = nil
         removeEscapeMonitor()
         cursorHider.show()
         timer?.invalidate()
@@ -208,6 +232,13 @@ final class LaserPointerController {
         stop()
     }
 
+    /// Use the same AppKit edge convention for both checks. In particular,
+    /// the top edge belongs to the current screen even on a stacked desktop.
+    static func newScreenFrame(for mouse: CGPoint, current: CGRect, screens: () -> [CGRect]) -> CGRect? {
+        guard !NSMouseInRect(mouse, current, false) else { return nil }
+        return screens().first { NSMouseInRect(mouse, $0, false) }
+    }
+
     private func tick() {
         guard let window, let pointerView else { return }
         let mouse = NSEvent.mouseLocation
@@ -224,15 +255,19 @@ final class LaserPointerController {
 
         // Follow the pointer across displays: the window covers only the screen
         // the pointer is on, and the trail restarts when it changes screens.
-        if !window.frame.contains(mouse),
-           let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
-            window.setFrame(screen.frame, display: false)
+        var frame = window.frame
+        let destination = Self.newScreenFrame(for: mouse, current: frame) {
+            NSScreen.screens.map(\.frame)
+        }
+        if let destination {
+            window.setFrame(destination, display: false)
+            frame = window.frame
             pointerView.resetTrail()
         }
 
         cursorHider.reassertIfNeeded()
 
-        let local = CGPoint(x: mouse.x - window.frame.minX, y: mouse.y - window.frame.minY)
+        let local = CGPoint(x: mouse.x - frame.minX, y: mouse.y - frame.minY)
         pointerView.update(pointer: local, now: now)
     }
 
@@ -303,7 +338,7 @@ final class LaserPointerController {
     }
 }
 
-final class LaserPointerView: NSView {
+class LaserPointerView: NSView {
     struct TrailPoint: Equatable {
         var point: CGPoint
         var time: TimeInterval
@@ -341,17 +376,18 @@ final class LaserPointerView: NSView {
 
     func update(pointer newPointer: CGPoint, now: TimeInterval) {
         let moved = newPointer != pointer
+        // Samples are chronological. While stationary only the next expiry
+        // can change the rendered trail, and an empty trail needs no work.
+        let expired = trail.first.map { now - $0.time >= trailLifetime } ?? false
+        guard moved || expired else { return }
         let oldTrail = trail
-        if showsTrail {
-            if moved {
-                trail.append(TrailPoint(point: newPointer, time: now))
-            }
+        if expired {
             trail = LaserPointerController.prunedTrail(trail, now: now, lifetime: trailLifetime)
         }
-        // Redraw only while something changes: the pointer moved or a trail
-        // segment faded out. Invalidate both the old and new areas so faded
-        // segments are erased.
-        guard moved || trail != oldTrail else { return }
+        if moved && showsTrail {
+            trail.append(TrailPoint(point: newPointer, time: now))
+        }
+        // Invalidate both the old and new areas so faded segments are erased.
         if let pointer {
             setNeedsDisplay(dirtyRect(around: pointer))
         }
