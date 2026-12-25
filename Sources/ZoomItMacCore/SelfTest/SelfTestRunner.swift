@@ -1006,10 +1006,10 @@ public enum SelfTestRunner {
         }
         func checkLayers(_ image: CGImage, dotX: Int) throws {
             // Sample the solid ring outside the white core, a trail segment,
-            // and unobscured camera content below it.
+            // and camera content 20 points to the right, outside the glow.
             let dot = try pixel(image, dotX + 8, 50)
             let trail = try pixel(image, dotX - 30, 50)
-            let backdrop = try pixel(image, dotX, 80)
+            let backdrop = try pixel(image, dotX + 40, 70)
             try expect(dot.r > 220 && dot.g < 40, "Laser must be above the webcam")
             try expect(trail.r > 80 && trail.g > 80, "Expected translucent trail over webcam")
             try expect(backdrop.g > 220 && backdrop.r < 40, "Expected unobscured webcam pixels")
@@ -1049,7 +1049,7 @@ public enum SelfTestRunner {
         }
         try expect(colored.width == 100 && colored.height == 50 && colored.colorSpace?.model == .rgb,
                    "A 1x grayscale canvas needs an RGB destination for the camera and laser")
-        try expect(try pixel(colored, 54, 25).r > 220 && pixel(colored, 50, 41).g > 220,
+        try expect(try pixel(colored, 54, 25).r > 220 && pixel(colored, 70, 35).g > 220,
                    "Camera and laser must survive color space conversion")
 
         let fullDisplay = CGRect(origin: .zero, size: screen.size)
