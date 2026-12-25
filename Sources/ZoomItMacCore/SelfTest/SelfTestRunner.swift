@@ -980,7 +980,7 @@ public enum SelfTestRunner {
         let view = LaserPointerView(color: .red, trailLifetime: 0.35)
         view.update(pointer: CGPoint(x: 125, y: 75), now: 1)
         view.update(pointer: CGPoint(x: 150, y: 75), now: 1.1)
-        let laser = RecordingOverlay.Laser(frame: screen, view: view)
+        let laser = RecordingOverlay.Laser(frame: screen, view: view, alpha: 1)
         let camera = WebcamRecordingFrame(image: green, frame: CGRect(x: -80, y: 175, width: 60, height: 40), cornerRadius: 0)
         var snapshots = 0
         func overlay(_ layer: RecordingOverlay.Laser?) -> RecordingOverlay {
@@ -999,7 +999,7 @@ public enum SelfTestRunner {
             return image
         }
         func pixel(_ image: CGImage, _ x: Int, _ y: Int) throws -> (r: UInt8, g: UInt8, b: UInt8) {
-            guard x < image.width, y < image.height, let data = image.dataProvider?.data,
+            guard image.bitsPerPixel == 32, x < image.width, y < image.height, let data = image.dataProvider?.data,
                   let bytes = CFDataGetBytePtr(data) else { throw SelfTestError.failure("Missing pixel") }
             let offset = y * image.bytesPerRow + x * 4
             return (bytes[offset + 2], bytes[offset + 1], bytes[offset])
@@ -1023,18 +1023,52 @@ public enum SelfTestRunner {
         try checkLayers(crop, dotX: 100)
         let fullCamera = WebcamRecordingFrame(image: green, frame: screen, cornerRadius: 0)
         try checkLayers(try frame(laser, crop: region, webcam: fullCamera), dotX: 100)
-        let offset = try frame(laser, crop: CGRect(x: 100.25, y: 10.25, width: 75, height: 40))
+        let fractional = CGRect(x: 100.25, y: 10.25, width: 75, height: 40)
+        let offset = try frame(laser, crop: fractional)
         try expect(offset.width == 151 && offset.height == 81, "Expected an integral pixel crop")
         try expect(try pixel(offset, 108, 30).r > 220, "Laser-only crop must use the rounded top-left origin")
+        let aligned = try frame(laser, crop: fractional, webcam: camera)
+        try expect(try pixel(aligned, 39, 60).b > 220 && pixel(aligned, 40, 60).g > 220,
+                   "Camera must use the same rounded crop origin as the laser")
 
-        let other = RecordingOverlay.Laser(frame: screen.offsetBy(dx: 200, dy: 0), view: view)
-        for inactive in [nil, other] {
+        // A circle can be rounded to a slightly different size by the window
+        // server. Its top and bottom extend past the recorded region.
+        let circle = WebcamRecordingFrame(image: green, frame: CGRect(x: -79.8, y: 165.2, width: 59.6, height: 59.6),
+                                          cornerRadius: 30)
+        let clipped = try frame(laser, crop: region, webcam: circle)
+        try checkLayers(clipped, dotX: 100)
+        try expect(try pixel(clipped, 44, 4).b > 220 && pixel(clipped, 100, 4).g > 220,
+                   "Region clipping must preserve the original circular camera mask")
+
+        // A 1x grayscale canvas can't supply the color space of a BGRA bitmap.
+        guard let gray = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)?.makeImage(),
+              let colored = RecordingOverlay(displayID: 1, screenFrame: screen, snapshot: { gray }, laser: laser)
+                .image(for: 1, sourceRect: region, webcam: camera) else {
+            throw SelfTestError.failure("Expected a composited grayscale canvas")
+        }
+        try expect(colored.width == 100 && colored.height == 50 && colored.colorSpace?.model == .rgb,
+                   "A 1x grayscale canvas needs an RGB destination for the camera and laser")
+        try expect(try pixel(colored, 54, 25).r > 220 && pixel(colored, 50, 41).g > 220,
+                   "Camera and laser must survive color space conversion")
+
+        let fullDisplay = CGRect(origin: .zero, size: screen.size)
+        let adjacent = WebcamRecordingFrame(image: green, frame: screen.offsetBy(dx: 200, dy: 0), cornerRadius: 0)
+        try expect(try frame(nil, crop: fullDisplay, webcam: adjacent) === canvas,
+                   "A camera on an adjacent display must leave the full-display snapshot alone")
+        let other = RecordingOverlay.Laser(frame: screen.offsetBy(dx: 200, dy: 0), view: view, alpha: 1)
+        let pending = RecordingOverlay.Laser(frame: screen, view: view, alpha: 0)
+        try expect(pending == nil, "A transparent laser awaiting exclusion must stay out of recordings")
+        for inactive in [nil, pending, other] {
             try expect(try frame(inactive) === canvas, "An unmodified full frame should reuse the snapshot")
             let fallback = try frame(inactive, crop: region)
             try expect(fallback.width == 200 && fallback.height == 100, "Fallback must preserve the crop")
             try expect(try pixel(fallback, 108, 50).b > 220, "Unexpected laser in fallback frame")
             try expect(try pixel(frame(inactive, webcam: camera), 308, 50).g > 220, "Fallback lost the camera")
         }
+        let outside = region.offsetBy(dx: 100, dy: 0)
+        try expect(overlay(laser).image(for: 1, sourceRect: outside, webcam: camera) == nil,
+                   "An empty crop must fall back to the screen sample")
         let before = snapshots
         try expect(overlay(laser).image(for: 2, sourceRect: nil, webcam: nil) == nil && snapshots == before,
                    "A canvas on another display must leave the original screen sample alone")

@@ -7,6 +7,12 @@ struct RecordingOverlay {
     struct Laser {
         let frame: CGRect
         let view: LaserPointerView
+
+        init?(frame: CGRect, view: LaserPointerView, alpha: CGFloat) {
+            guard alpha > 0 else { return nil }
+            self.frame = frame
+            self.view = view
+        }
     }
 
     let displayID: CGDirectDisplayID
@@ -35,13 +41,7 @@ struct RecordingOverlay {
         )
         let camera = webcam.flatMap { $0.frame.intersection(area).isEmpty ? nil : $0 }
         let pointer = laser.flatMap { $0.frame.intersection(area).isEmpty ? nil : $0 }
-        guard camera != nil || pointer != nil,
-              let context = CGContext(
-                data: nil, width: background.width, height: background.height,
-                bitsPerComponent: 8, bytesPerRow: 0,
-                space: background.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-              ) else { return background }
+        guard camera != nil || pointer != nil, let context = bitmapContext(for: background) else { return background }
 
         context.draw(background, in: CGRect(origin: .zero, size: pixels.size))
         context.scaleBy(x: scale, y: scale)
@@ -58,12 +58,29 @@ struct RecordingOverlay {
         return context.makeImage() ?? background
     }
 
+    private func bitmapContext(for image: CGImage) -> CGContext? {
+        func makeContext(_ space: CGColorSpace) -> CGContext? {
+            CGContext(
+                data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            )
+        }
+        // Preserve the display profile when it supports BGRA. A grayscale or
+        // incompatible profile still needs a color destination for the layers.
+        if let space = image.colorSpace, space.model == .rgb, let context = makeContext(space) {
+            return context
+        }
+        return makeContext(CGColorSpaceCreateDeviceRGB())
+    }
+
     private func drawWebcam(_ webcam: WebcamRecordingFrame, in context: CGContext) {
         context.saveGState()
         defer { context.restoreGState() }
-        let frame = webcam.frame
-        context.addPath(CGPath(roundedRect: frame, cornerWidth: webcam.cornerRadius,
-                               cornerHeight: webcam.cornerRadius, transform: nil))
+        let frame = webcam.frame.standardized
+        // AppKit can round the preview bounds independently of the camera rect.
+        let radius = min(max(0, webcam.cornerRadius), frame.width / 2, frame.height / 2)
+        context.addPath(CGPath(roundedRect: frame, cornerWidth: radius, cornerHeight: radius, transform: nil))
         context.clip()
         context.interpolationQuality = .high
 

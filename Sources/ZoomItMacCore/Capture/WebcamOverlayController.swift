@@ -235,7 +235,8 @@ final class WebcamOverlayController {
         self.window = window
         self.session = session
         self.frameOutput = frameOutput
-        self.recordingFrame = frame
+        // Use the same AppKit-rounded frame before and after the first drag.
+        self.recordingFrame = window.frame
         self.recordingCornerRadius = cornerRadius(for: shape, size: size, bounds: contentView.bounds)
 
         if canWaitForFirstFrame {
